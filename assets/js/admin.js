@@ -38,10 +38,16 @@ function showStatus(el, message, type) {
 }
 function hideStatus(el) { el.className = 'status-msg'; }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 async function gh(path, options = {}) {
   const token = getToken();
   if (!token) throw new Error('먼저 GitHub 토큰을 입력하고 저장하세요.');
+  const method = (options.method || 'GET').toUpperCase();
   const res = await fetch(API_BASE + path, {
+    // GitHub API의 GET 응답은 Cache-Control: max-age=60 이라 브라우저가 1분 동안 캐시합니다.
+    // 그러면 방금 커밋한 내용 대신 예전 gallery.json·브랜치 위치를 읽어 저장 시 409/422 충돌이 나므로 항상 새로 받습니다.
+    cache: method === 'GET' ? 'no-store' : 'default',
     ...options,
     headers: {
       Authorization: `Bearer ${token}`,
@@ -53,7 +59,9 @@ async function gh(path, options = {}) {
   if (!res.ok) {
     let msg = res.statusText;
     try { const j = await res.json(); msg = j.message || msg; } catch (e) { /* ignore */ }
-    throw new Error(`GitHub API 오류 (${res.status}): ${msg}`);
+    const err = new Error(`GitHub API 오류 (${res.status}): ${msg}`);
+    err.status = res.status;
+    throw err;
   }
   if (res.status === 204) return null;
   return res.json();
@@ -71,35 +79,61 @@ async function putJSONFile(path, content, sha, message) {
   return gh(`/contents/${path}`, { method: 'PUT', body: JSON.stringify(body) });
 }
 
+// JSON 파일을 최신 상태로 읽어 mutate(content)로 고친 뒤 저장합니다. 그 사이 다른 커밋이 끼어들어
+// 충돌(409/422)이 나면 다시 읽어서 같은 수정을 재적용합니다(최대 3회).
+async function mutateJSONFile(path, mutate, message) {
+  for (let attempt = 1; ; attempt++) {
+    const { sha, content } = await getJSONFile(path);
+    const result = mutate(content);
+    try {
+      await putJSONFile(path, content, sha, typeof message === 'function' ? message(result) : message);
+      return result;
+    } catch (e) {
+      if (![409, 422].includes(e.status) || attempt >= 3) throw e;
+      await sleep(1000 * attempt);
+    }
+  }
+}
+
 // 큰 파일 업로드: GitHub Contents API(PUT /contents)는 1MB 제한이 있어,
 // Git Data API(blob → tree → commit → ref 갱신)를 직접 조합해 최대 100MB까지 업로드합니다.
 async function uploadLargeFile(path, base64Content, message) {
-  const ref = await gh(`/git/refs/heads/${BRANCH}`);
-  const baseCommitSha = ref.object.sha;
-  const baseCommit = await gh(`/git/commits/${baseCommitSha}`);
-
   const blob = await gh('/git/blobs', {
     method: 'POST',
     body: JSON.stringify({ content: base64Content, encoding: 'base64' }),
   });
 
-  const tree = await gh('/git/trees', {
-    method: 'POST',
-    body: JSON.stringify({
-      base_tree: baseCommit.tree.sha,
-      tree: [{ path, mode: '100644', type: 'blob', sha: blob.sha }],
-    }),
-  });
+  // 브랜치가 그 사이 다른 커밋으로 움직였으면 ref 갱신이 422(not a fast forward)로 거절됩니다.
+  // 그때는 최신 커밋을 다시 읽어 그 위에 커밋을 새로 만들어 재시도합니다(최대 3회, 강제 덮어쓰기 없음).
+  for (let attempt = 1; ; attempt++) {
+    const ref = await gh(`/git/refs/heads/${BRANCH}`);
+    const baseCommitSha = ref.object.sha;
+    const baseCommit = await gh(`/git/commits/${baseCommitSha}`);
 
-  const commit = await gh('/git/commits', {
-    method: 'POST',
-    body: JSON.stringify({ message, tree: tree.sha, parents: [baseCommitSha] }),
-  });
+    const tree = await gh('/git/trees', {
+      method: 'POST',
+      body: JSON.stringify({
+        base_tree: baseCommit.tree.sha,
+        tree: [{ path, mode: '100644', type: 'blob', sha: blob.sha }],
+      }),
+    });
 
-  await gh(`/git/refs/heads/${BRANCH}`, {
-    method: 'PATCH',
-    body: JSON.stringify({ sha: commit.sha }),
-  });
+    const commit = await gh('/git/commits', {
+      method: 'POST',
+      body: JSON.stringify({ message, tree: tree.sha, parents: [baseCommitSha] }),
+    });
+
+    try {
+      await gh(`/git/refs/heads/${BRANCH}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ sha: commit.sha }),
+      });
+      return;
+    } catch (e) {
+      if (e.status !== 422 || attempt >= 3) throw e;
+      await sleep(1000 * attempt);
+    }
+  }
 }
 
 async function deleteFile(path, sha, message) {
@@ -391,9 +425,9 @@ async function addGalleryPhotos(date, caption, files, onProgress) {
     images.push(path);
     if (onProgress) onProgress(images.length, files.length);
   }
-  const { sha, content } = await getJSONFile('data/gallery.json');
-  content.unshift({ date, caption: caption || '', images });
-  await putJSONFile('data/gallery.json', content, sha, `포토갤러리 등록: ${caption || date} (${images.length}장)`);
+  await mutateJSONFile('data/gallery.json', (content) => {
+    content.unshift({ date, caption: caption || '', images });
+  }, `포토갤러리 등록: ${caption || date} (${images.length}장)`);
 }
 
 async function getGalleryPost(index) {
@@ -412,12 +446,12 @@ async function updateGalleryPost(index, date, caption, files, onProgress) {
       if (onProgress) onProgress(uploaded.length, files.length);
     }
   }
-  const { sha, content } = await getJSONFile('data/gallery.json');
-  const item = content[index];
-  if (!item) throw new Error('게시물을 찾을 수 없습니다. 목록을 새로고침해 주세요.');
-  const existingImages = Array.isArray(item.images) ? item.images : (item.image ? [item.image] : []);
-  content[index] = { date, caption: caption || '', images: [...existingImages, ...uploaded] };
-  await putJSONFile('data/gallery.json', content, sha, `포토갤러리 수정: ${caption || date}`);
+  await mutateJSONFile('data/gallery.json', (content) => {
+    const item = content[index];
+    if (!item) throw new Error('게시물을 찾을 수 없습니다. 목록을 새로고침해 주세요.');
+    const existingImages = Array.isArray(item.images) ? item.images : (item.image ? [item.image] : []);
+    content[index] = { date, caption: caption || '', images: [...existingImages, ...uploaded] };
+  }, `포토갤러리 수정: ${caption || date}`);
 }
 
 // 이미 등록된 게시물에 사진을 추가로 업로드합니다. 파일 선택 창은 한 폴더 안에서만
@@ -436,19 +470,22 @@ async function appendGalleryPhotos(index, files, onProgress) {
     if (onProgress) onProgress(uploaded.length, files.length);
   }
 
-  const { sha, content } = await getJSONFile('data/gallery.json');
-  const item = content[index];
-  if (!item) throw new Error('업로드는 완료됐지만 게시물을 찾지 못해 목록에 반영하지 못했습니다. 목록을 새로고침해 주세요.');
-  const existingImages = Array.isArray(item.images) ? item.images : (item.image ? [item.image] : []);
-  item.images = [...existingImages, ...uploaded];
-  delete item.image;
-  await putJSONFile('data/gallery.json', content, sha, `포토갤러리 사진 추가: ${label} (+${uploaded.length}장)`);
+  await mutateJSONFile('data/gallery.json', (content) => {
+    // 업로드하는 동안 목록 순서가 바뀌었을 수 있어, 같은 날짜·설명의 게시물을 다시 찾습니다.
+    const same = (g) => g && g.date === target.date && (g.caption || '') === (target.caption || '');
+    const at = same(content[index]) ? index : content.findIndex(same);
+    const item = content[at];
+    if (!item) throw new Error('업로드는 완료됐지만 게시물을 찾지 못해 목록에 반영하지 못했습니다. 목록을 새로고침해 주세요.');
+    const existingImages = Array.isArray(item.images) ? item.images : (item.image ? [item.image] : []);
+    item.images = [...existingImages, ...uploaded];
+    delete item.image;
+  }, `포토갤러리 사진 추가: ${label} (+${uploaded.length}장)`);
 }
 
 async function deleteGalleryPhoto(index) {
-  const { sha, content } = await getJSONFile('data/gallery.json');
-  const removed = content.splice(index, 1)[0];
-  await putJSONFile('data/gallery.json', content, sha, `포토갤러리 삭제: ${removed ? (removed.caption || removed.date) : ''}`);
+  const removed = await mutateJSONFile('data/gallery.json',
+    (content) => content.splice(index, 1)[0],
+    (r) => `포토갤러리 삭제: ${r ? (r.caption || r.date) : ''}`);
   const images = removed ? (Array.isArray(removed.images) ? removed.images : (removed.image ? [removed.image] : [])) : [];
   for (const image of images) {
     try {
