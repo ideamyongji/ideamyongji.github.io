@@ -14,6 +14,20 @@
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/wanted-sans@1.0.3/fonts/webfonts/variable/split/WantedSansVariable.css">
 <link rel="stylesheet" href="assets/css/style.css?v=20261009">
 <link rel="stylesheet" href="assets/css/renewal-chrome.css?v=20261009">
+<style>
+  /* 포토갤러리 수정 모드: 등록된 사진 썸네일(대표 지정·삭제) */
+  .photo-strip { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 10px; }
+  .photo-tile { position: relative; margin: 0; border-radius: 14px; overflow: hidden; background: #efe3dc; border: 1px solid rgba(124,110,102,.18); }
+  .photo-tile.is-cover { border: 2px solid var(--rn-point, #7c6e66); }
+  .photo-tile img { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: cover; }
+  .photo-tile.is-removed img { opacity: .25; filter: grayscale(1); }
+  .photo-badge { position: absolute; top: 6px; left: 6px; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 700; color: #fff; background: var(--rn-point, #7c6e66); }
+  .photo-tile.is-removed .photo-badge { background: #b42318; }
+  .photo-actions { display: flex; gap: 4px; padding: 6px; }
+  .photo-actions button { flex: 1; min-height: 30px; padding: 0 6px; border-radius: 999px; font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; border: 1px solid rgba(124,110,102,.35); background: #fff; color: #3e3430; }
+  .photo-actions button:disabled { opacity: .4; cursor: default; }
+  .photo-actions button.is-danger { color: #b42318; border-color: rgba(180,35,24,.35); }
+</style>
 </head>
 <body>
 <svg class="icon-sprite" aria-hidden="true" focusable="false" style="position:absolute;width:0;height:0;overflow:hidden">
@@ -241,7 +255,7 @@
       <div class="grid grid--2">
         <div class="card">
           <h3 id="gallery-form-title" style="font-size:16px; margin-bottom:16px;">새 게시물 등록</h3>
-          <p class="field hint" style="margin-top:-8px; margin-bottom:16px;">사진을 여러 장 선택하면 사이트에서 캐러셀(넘겨보기)로 표시됩니다. 이미지 파일만 업로드할 수 있으며, 장당 최대 100MB까지 가능합니다. 수정 모드에서는 사진을 추가로 더 올릴 수도 있습니다.</p>
+          <p class="field hint" style="margin-top:-8px; margin-bottom:16px;">사진을 여러 장 선택하면 사이트에서 캐러셀(넘겨보기)로 표시됩니다. 이미지 파일만 업로드할 수 있으며, 장당 최대 100MB까지 가능합니다. 수정 모드에서는 대표 사진을 바꾸거나 사진을 삭제하고, 사진을 더 올릴 수도 있습니다.</p>
           <div id="gallery-status" class="status-msg"></div>
           <form id="gallery-form">
             <input type="hidden" id="gallery-edit-index" value="">
@@ -252,6 +266,10 @@
             <div class="field">
               <label for="gallery-caption">설명 <span class="hint">(선택)</span></label>
               <input type="text" id="gallery-caption" placeholder="예: 2026 IDEA 미니 해커톤 현장">
+            </div>
+            <div class="field" id="gallery-edit-photos-field" hidden>
+              <label>등록된 사진 <span class="hint">(첫 번째 사진이 대표 사진입니다. 바꾼 내용은 '수정하기'를 눌러야 저장됩니다)</span></label>
+              <div id="gallery-edit-photos" class="photo-strip"></div>
             </div>
             <div class="field">
               <label for="gallery-image">사진 파일 <span class="hint" id="gallery-image-hint">(여러 장 선택 가능)</span></label>
@@ -277,6 +295,6 @@
 
 <footer class="rn-minifoot">© 2026 명지대학교 IDEA 사업단(인공지능 융합 디자인-엔지니어링 사업단). All rights reserved.</footer>
 
-<script src="assets/js/admin.js?v=20261210"></script>
+<script src="assets/js/admin.js?v=20261210b"></script>
 </body>
 </html>

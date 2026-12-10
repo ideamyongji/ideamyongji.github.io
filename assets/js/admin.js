@@ -430,14 +430,20 @@ async function addGalleryPhotos(date, caption, files, onProgress) {
   }, `포토갤러리 등록: ${caption || date} (${images.length}장)`);
 }
 
+function galleryImagesOf(item) {
+  if (!item) return [];
+  return Array.isArray(item.images) ? [...item.images] : (item.image ? [item.image] : []);
+}
+
 async function getGalleryPost(index) {
   const { content } = await getJSONFile('data/gallery.json');
   return content[index];
 }
 
-// 날짜·설명을 수정합니다. 이 화면에서 사진을 추가로 선택하면 기존 사진 뒤에 이어서
-// 업로드·병합합니다(사진 자체를 빼거나 순서를 바꾸는 기능은 없음).
-async function updateGalleryPost(index, date, caption, files, onProgress) {
+// 날짜·설명을 수정합니다. snapshot은 수정 화면을 열 때 읽은 게시물, keep은 남길 기존 사진을
+// 원하는 순서대로(첫 번째 = 대표 사진) 담은 배열입니다. 새로 고른 사진은 그 뒤에 이어 붙이고,
+// keep에서 빠진 사진은 저장 후 저장소에서도 지웁니다.
+async function updateGalleryPost(index, snapshot, keep, date, caption, files, onProgress) {
   const uploaded = [];
   if (files && files.length) {
     for (const file of files) {
@@ -446,12 +452,26 @@ async function updateGalleryPost(index, date, caption, files, onProgress) {
       if (onProgress) onProgress(uploaded.length, files.length);
     }
   }
-  await mutateJSONFile('data/gallery.json', (content) => {
-    const item = content[index];
-    if (!item) throw new Error('게시물을 찾을 수 없습니다. 목록을 새로고침해 주세요.');
-    const existingImages = Array.isArray(item.images) ? item.images : (item.image ? [item.image] : []);
-    content[index] = { date, caption: caption || '', images: [...existingImages, ...uploaded] };
-  }, `포토갤러리 수정: ${caption || date}`);
+  const before = galleryImagesOf(snapshot);
+  const removed = before.filter((p) => !keep.includes(p));
+  const saved = await mutateJSONFile('data/gallery.json', (content) => {
+    const same = (g) => g && g.date === snapshot.date && (g.caption || '') === (snapshot.caption || '');
+    const at = same(content[index]) ? index : content.findIndex(same);
+    if (at < 0) throw new Error('게시물을 찾을 수 없습니다. 목록을 새로고침해 주세요.');
+    const current = galleryImagesOf(content[at]);
+    // 수정 화면을 연 뒤 다른 곳에서 추가된 사진은 잃지 않도록 뒤에 붙입니다.
+    const extra = current.filter((p) => !before.includes(p));
+    const images = [...keep.filter((p) => current.includes(p)), ...extra, ...uploaded];
+    if (!images.length) throw new Error('사진을 최소 1장 남겨 주세요.');
+    content[at] = { date, caption: caption || '', images };
+    return images;
+  }, `포토갤러리 수정: ${caption || date}${removed.length ? ` (사진 ${removed.length}장 삭제)` : ''}`);
+  for (const image of removed.filter((p) => !saved.includes(p))) {
+    try {
+      const fileData = await gh(`/contents/${image}?ref=${BRANCH}`);
+      if (fileData) await deleteFile(image, fileData.sha, `포토갤러리 사진 삭제: ${caption || date}`);
+    } catch (e) { /* 파일 삭제 실패는 무시 (목록에서는 이미 제거됨) */ }
+  }
 }
 
 // 이미 등록된 게시물에 사진을 추가로 업로드합니다. 파일 선택 창은 한 폴더 안에서만
@@ -677,6 +697,44 @@ document.addEventListener('DOMContentLoaded', async () => {
   const galleryCancelBtn = $('#gallery-cancel-edit');
   const galleryImageHint = $('#gallery-image-hint');
   const galleryEditIndex = $('#gallery-edit-index');
+  const galleryPhotosField = $('#gallery-edit-photos-field');
+  const galleryPhotosEl = $('#gallery-edit-photos');
+  let gallerySnapshot = null;   // 수정 화면을 열 때 읽은 게시물
+  let galleryPhotos = [];       // [{ path, removed }] — 화면 순서 = 저장 순서
+
+  function renderEditPhotos() {
+    const coverAt = galleryPhotos.findIndex((p) => !p.removed);
+    galleryPhotosEl.innerHTML = galleryPhotos.map((p, i) => {
+      const src = encodeURI(p.path);
+      const raw = `https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/${BRANCH}/${src}`;
+      const isCover = i === coverAt;
+      return `
+        <figure class="photo-tile${isCover ? ' is-cover' : ''}${p.removed ? ' is-removed' : ''}">
+          <img src="${src}" alt="${i + 1}번째 사진" loading="lazy" onerror="this.onerror=null; this.src='${raw}'">
+          ${isCover ? '<span class="photo-badge">대표</span>' : ''}${p.removed ? '<span class="photo-badge">삭제 예정</span>' : ''}
+          <div class="photo-actions">
+            ${p.removed
+              ? `<button type="button" data-photo-restore="${i}">되살리기</button>`
+              : `<button type="button" data-photo-cover="${i}" ${isCover ? 'disabled' : ''}>대표로</button>
+                 <button type="button" class="is-danger" data-photo-remove="${i}">삭제</button>`}
+          </div>
+        </figure>`;
+    }).join('');
+  }
+
+  galleryPhotosEl.addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    if (b.dataset.photoCover) {
+      const [moved] = galleryPhotos.splice(Number(b.dataset.photoCover), 1);
+      galleryPhotos.unshift(moved);
+    } else if (b.dataset.photoRemove) {
+      galleryPhotos[Number(b.dataset.photoRemove)].removed = true;
+    } else if (b.dataset.photoRestore) {
+      galleryPhotos[Number(b.dataset.photoRestore)].removed = false;
+    }
+    renderEditPhotos();
+  });
 
   function resetGalleryFormToAddMode() {
     galleryForm.reset();
@@ -686,12 +744,20 @@ document.addEventListener('DOMContentLoaded', async () => {
     gallerySubmitBtn.disabled = false;
     galleryCancelBtn.hidden = true;
     galleryImageHint.textContent = '(여러 장 선택 가능)';
+    gallerySnapshot = null;
+    galleryPhotos = [];
+    galleryPhotosEl.innerHTML = '';
+    galleryPhotosField.hidden = true;
   }
 
   async function enterGalleryEditMode(index) {
     hideStatus(galleryStatus);
     const item = await getGalleryPost(index);
     if (!item) return;
+    gallerySnapshot = item;
+    galleryPhotos = galleryImagesOf(item).map((path) => ({ path, removed: false }));
+    renderEditPhotos();
+    galleryPhotosField.hidden = false;
     galleryEditIndex.value = String(index);
     $('#gallery-date').value = dotDateToInputValue(item.date);
     $('#gallery-caption').value = item.caption || '';
@@ -717,6 +783,13 @@ document.addEventListener('DOMContentLoaded', async () => {
       showStatus(galleryStatus, isEdit ? '날짜를 입력하세요.' : '날짜와 사진 파일을 선택하세요.', 'error');
       return;
     }
+    const keep = galleryPhotos.filter((p) => !p.removed).map((p) => p.path);
+    const removedCount = galleryPhotos.length - keep.length;
+    if (isEdit && !keep.length && !files.length) {
+      showStatus(galleryStatus, '사진을 최소 1장 남겨 주세요. 게시물 전체를 지우려면 오른쪽 목록의 \'삭제\'를 사용하세요.', 'error');
+      return;
+    }
+    if (isEdit && removedCount && !confirm(`사진 ${removedCount}장을 삭제합니다. 저장하면 되돌릴 수 없습니다. 계속할까요?`)) return;
     const oversized = files.find((f) => f.size > MAX_UPLOAD_BYTES);
     if (oversized) {
       showStatus(galleryStatus, `"${oversized.name}" 파일 용량이 너무 큽니다. GitHub API 제한으로 장당 ${Math.floor(MAX_UPLOAD_BYTES / 1024 / 1024)}MB 이하만 업로드할 수 있습니다.`, 'error');
@@ -727,7 +800,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     btn.textContent = files.length > 1 ? `업로드 중… (1/${files.length})` : (isEdit ? '수정 중…' : '업로드 중…');
     try {
       if (isEdit) {
-        await updateGalleryPost(Number(editIndex), date, caption, files, (done, total) => {
+        await updateGalleryPost(Number(editIndex), gallerySnapshot, keep, date, caption, files, (done, total) => {
           btn.textContent = `업로드 중… (${done}/${total})`;
         });
         showStatus(galleryStatus, '게시물이 수정되었습니다. 30~60초 후 사이트에 반영됩니다.', 'success');
